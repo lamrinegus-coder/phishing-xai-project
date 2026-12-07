@@ -1,5 +1,8 @@
+import ipaddress
 import re
-from urllib.parse import urlparse
+import socket
+from urllib.parse import urljoin, urlparse
+
 import pandas as pd
 import requests
 
@@ -8,6 +11,80 @@ from feeds import ensure_scheme, extract_domain
 
 IPV4_PATTERN = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
 HEX_ESCAPE_PATTERN = re.compile(r"%[0-9a-fA-F]{2}")
+MAX_HTML_BYTES = 2 * 1024 * 1024  # 2 MB limit
+
+HTML_LIVE_COLS: list[str] = [
+    "LineOfCode",
+    "LargestLineLength",
+    "NoOfImage",
+    "NoOfJS",
+    "NoOfCSS",
+    "NoOfSelfRef",
+    "NoOfExternalRef",
+    "HasPasswordField",
+    "HasSubmitButton",
+    "HasSocialNet",
+]
+
+STAGE2_LIVE_COLS: list[str] = list(dict.fromkeys([*URL_ONLY_COLS, *HTML_LIVE_COLS]))
+
+
+def _is_unsafe_host(hostname: str) -> bool:
+    """Block localhost, private, loopback, link-local, multicast, and reserved IPs."""
+    host = (hostname or "").strip().lower().strip(".")
+    if not host or host == "localhost" or host.endswith(".localhost"):
+        return True
+
+    # If hostname is already an IP literal
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        return (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        )
+    except ValueError:
+        pass
+
+    # Resolve DNS and verify all returned IPs are safe
+    try:
+        addr_info = socket.getaddrinfo(host, None)
+        if not addr_info:
+            return True
+        for item in addr_info:
+            ip_str = item[4][0].split("%")[0]
+            ip_obj = ipaddress.ip_address(ip_str)
+            if (
+                ip_obj.is_private
+                or ip_obj.is_loopback
+                or ip_obj.is_link_local
+                or ip_obj.is_multicast
+                or ip_obj.is_reserved
+                or ip_obj.is_unspecified
+            ):
+                return True
+    except OSError:
+        return True
+
+    return False
+
+
+def _validate_url_for_fetch(raw_url: str) -> tuple[bool, str, str]:
+    """Validate scheme and target host against SSRF before making network calls."""
+    candidate = ensure_scheme(raw_url.strip(), default_scheme="https")
+    parsed = urlparse(candidate)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"}:
+        return False, f"Blocked scheme: {scheme or 'none'}", candidate
+
+    hostname = parsed.hostname or ""
+    if _is_unsafe_host(hostname):
+        return False, f"Blocked unsafe/private host: {hostname}", candidate
+
+    return True, "", candidate
 
 
 def extract_url_features(raw_url: str) -> dict[str, float | int]:
@@ -75,9 +152,17 @@ def extract_url_features(raw_url: str) -> dict[str, float | int]:
     }
 
 
-def fetch_page_html(raw_url: str, timeout: float = 5.0) -> tuple[bool, str, str]:
-    """Safely fetch HTML from a URL. Returns (success, html_or_reason, final_url)."""
-    candidate = ensure_scheme(raw_url, default_scheme="https")
+def fetch_page_html(
+    raw_url: str,
+    timeout: float = 5.0,
+    max_redirects: int = 5,
+    max_bytes: int = MAX_HTML_BYTES,
+) -> tuple[bool, str, str]:
+    """Safely fetch HTML with SSRF checks, redirect validation, and byte cap."""
+    ok, reason, current_url = _validate_url_for_fetch(raw_url)
+    if not ok:
+        return False, reason, current_url
+
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -85,38 +170,75 @@ def fetch_page_html(raw_url: str, timeout: float = 5.0) -> tuple[bool, str, str]
             "Chrome/124.0.0.0 Safari/537.36"
         )
     }
+
     try:
-        resp = requests.get(candidate, headers=headers, timeout=timeout, allow_redirects=True)
-        resp.raise_for_status()
-        content_type = resp.headers.get("Content-Type", "").lower()
-        if "text/html" not in content_type and "<html" not in resp.text.lower():
-            return False, f"Non-HTML response ({content_type or 'unknown'})", str(resp.url)
-        return True, resp.text, str(resp.url)
+        for _ in range(max_redirects + 1):
+            resp = requests.get(
+                current_url,
+                headers=headers,
+                timeout=timeout,
+                allow_redirects=False,
+                stream=True,
+            )
+            try:
+                if resp.is_redirect or resp.is_permanent_redirect:
+                    location = resp.headers.get("Location")
+                    if not location:
+                        return False, "Redirect without Location header", current_url
+                    next_url = urljoin(current_url, location)
+                    ok_next, reason_next, validated_next = _validate_url_for_fetch(next_url)
+                    if not ok_next:
+                        return False, reason_next, validated_next
+                    current_url = validated_next
+                    continue
+
+                resp.raise_for_status()
+                content_type = resp.headers.get("Content-Type", "").lower()
+
+                chunks: list[bytes] = []
+                total_bytes = 0
+                for chunk in resp.iter_content(chunk_size=16384):
+                    if not chunk:
+                        continue
+                    total_bytes += len(chunk)
+                    if total_bytes > max_bytes:
+                        return False, f"Response exceeded {max_bytes} bytes", current_url
+                    chunks.append(chunk)
+
+                html_text = b"".join(chunks).decode(resp.encoding or "utf-8", errors="replace")
+                if "text/html" not in content_type and "<html" not in html_text.lower():
+                    return False, f"Non-HTML response ({content_type or 'unknown'})", current_url
+                return True, html_text, current_url
+            finally:
+                resp.close()
+
+        return False, f"Exceeded max redirects ({max_redirects})", current_url
     except Exception as exc:
-        return False, f"{type(exc).__name__}: {exc}", candidate
+        return False, f"{type(exc).__name__}: {exc}", current_url
 
 
 def build_stage2_row(
     raw_url: str,
     html: str,
     fetched_ok: bool,
-    full_cols: list[str],
+    stage2_cols: list[str],
     train_medians: pd.Series,
 ) -> dict[str, float | int]:
-    """Construct all 50 Stage-2 features using URL features + live HTML when available."""
-    row: dict[str, float | int] = {col: float(train_medians[col]) for col in full_cols}
-
-    # Overwrite with exact 20 URL-only features
+    """Construct aligned Stage-2 features using URL features + live HTML features."""
+    row: dict[str, float | int] = {}
     url_feats = extract_url_features(raw_url)
-    for key, val in url_feats.items():
-        if key in row:
-            row[key] = val
 
-    # If the page could not be fetched, avoid inflating legitimacy via similarity/page medians
+    for col in stage2_cols:
+        if col in url_feats:
+            row[col] = url_feats[col]
+        elif col in HTML_LIVE_COLS:
+            row[col] = 0
+        elif col in train_medians.index:
+            row[col] = float(train_medians[col])
+        else:
+            row[col] = 0.0
+
     if not fetched_ok or not html:
-        for col in ("URLSimilarityIndex", "LineOfCode", "LargestLineLength", "NoOfSelfRef", "NoOfImage"):
-            if col in row:
-                row[col] = 0.0
         return row
 
     target_host = extract_domain(raw_url)

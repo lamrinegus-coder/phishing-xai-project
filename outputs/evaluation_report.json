@@ -1,0 +1,34 @@
+{
+  "stage1": {
+    "stage": "stage1_url",
+    "threshold": 0.5,
+    "samples": 47159,
+    "precision": 0.994,
+    "recall": 0.9984,
+    "f1": 0.9962,
+    "roc_auc": 0.9984,
+    "pr_auc": 0.9982,
+    "confusion_matrix": {
+      "tn": 20026,
+      "fp": 163,
+      "fn": 43,
+      "tp": 26927
+    }
+  },
+  "stage2": {
+    "stage": "stage2_aligned",
+    "threshold": 0.5,
+    "samples": 47159,
+    "precision": 0.9999,
+    "recall": 1.0,
+    "f1": 0.9999,
+    "roc_auc": 1.0,
+    "pr_auc": 1.0,
+    "confusion_matrix": {
+      "tn": 20187,
+      "fp": 2,
+      "fn": 1,
+      "tp": 26969
+    }
+  }
+}

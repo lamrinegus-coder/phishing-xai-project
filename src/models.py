@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from pathlib import Path
+
 import joblib
 import pandas as pd
 from sklearn.model_selection import train_test_split
@@ -12,14 +13,14 @@ from config import (
     STAGE2_MODEL_PATH,
     URL_ONLY_COLS,
 )
-from features import extract_url_features
+from features import STAGE2_LIVE_COLS, extract_url_features
 
 
 @dataclass
 class TrainedModels:
     stage1_model: XGBClassifier
     stage2_model: XGBClassifier
-    full_cols: list[str]
+    stage2_cols: list[str]
     train_medians: pd.Series
     idx_train: pd.Index | None = None
     idx_test: pd.Index | None = None
@@ -75,9 +76,17 @@ def _build_aligned_stage1_features(df: pd.DataFrame) -> pd.DataFrame:
     return x_s1[URL_ONLY_COLS]
 
 
+def _resolve_stage2_cols(df: pd.DataFrame) -> list[str]:
+    """Use live-extractable Stage-2 features present in training data."""
+    available = [col for col in STAGE2_LIVE_COLS if col in df.columns and col not in DROP_COLS]
+    if available:
+        return available
+    return [col for col in df.columns if col not in DROP_COLS]
+
+
 def train_two_stage_models(df: pd.DataFrame) -> TrainedModels:
-    """Train Stage 1 (aligned URL extractor features) and Stage 2 (50 full features)."""
-    full_cols = [col for col in df.columns if col not in DROP_COLS]
+    """Train Stage 1 (20 URL features) and Stage 2 (aligned live-available features)."""
+    stage2_cols = _resolve_stage2_cols(df)
     y = df["label"].astype(int)
 
     idx_train, idx_test = train_test_split(
@@ -85,19 +94,20 @@ def train_two_stage_models(df: pd.DataFrame) -> TrainedModels:
     )
 
     x_s1_all = _build_aligned_stage1_features(df)
+    x_s2_all = df[stage2_cols]
 
     stage1_model = _build_xgb()
     stage1_model.fit(x_s1_all.loc[idx_train, URL_ONLY_COLS], y.loc[idx_train])
 
     stage2_model = _build_xgb()
-    stage2_model.fit(df.loc[idx_train, full_cols], y.loc[idx_train])
+    stage2_model.fit(x_s2_all.loc[idx_train, stage2_cols], y.loc[idx_train])
 
-    train_medians = df.loc[idx_train, full_cols].median()
+    train_medians = x_s2_all.loc[idx_train, stage2_cols].median()
 
     return TrainedModels(
         stage1_model=stage1_model,
         stage2_model=stage2_model,
-        full_cols=full_cols,
+        stage2_cols=stage2_cols,
         train_medians=train_medians,
         idx_train=idx_train,
         idx_test=idx_test,
@@ -117,7 +127,7 @@ def save_two_stage_models(
     joblib.dump(models.stage2_model, stage2_path)
     joblib.dump(
         {
-            "full_cols": models.full_cols,
+            "stage2_cols": models.stage2_cols,
             "train_medians": models.train_medians,
         },
         meta_path,
@@ -135,9 +145,10 @@ def load_two_stage_models(
     stage1_model = joblib.load(stage1_path)
     stage2_model = joblib.load(stage2_path)
     meta = joblib.load(meta_path)
+    resolved_cols = meta.get("stage2_cols") or meta.get("full_cols") or []
     return TrainedModels(
         stage1_model=stage1_model,
         stage2_model=stage2_model,
-        full_cols=meta["full_cols"],
+        stage2_cols=resolved_cols,
         train_medians=meta["train_medians"],
     )
