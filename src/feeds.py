@@ -23,8 +23,8 @@ def extract_domain(raw_url: str) -> str:
     return host
 
 
-def normalize_url(raw_url: str) -> str:
-    """Normalize scheme, host, and trailing slash for exact feed comparison."""
+def normalize_url(raw_url: str, keep_query: bool = True) -> str:
+    """Normalize scheme, host, trailing slash, and optionally query string."""
     if not isinstance(raw_url, str) or not raw_url.strip():
         return ""
     parsed = urlparse(ensure_scheme(raw_url))
@@ -33,7 +33,10 @@ def normalize_url(raw_url: str) -> str:
         host = host[4:]
     path = parsed.path.rstrip("/")
     scheme = (parsed.scheme or "http").lower()
-    return f"{scheme}://{host}{path}"
+    base = f"{scheme}://{host}{path}"
+    if keep_query and parsed.query:
+        return f"{base}?{parsed.query}"
+    return base
 
 
 def load_threat_intel(
@@ -51,7 +54,7 @@ def load_threat_intel(
         if "url" in v_df.columns:
             for raw in v_df["url"].dropna():
                 text = str(raw)
-                norm_u = normalize_url(text)
+                norm_u = normalize_url(text, keep_query=True)
                 dom = extract_domain(text)
                 if norm_u:
                     phishing_urls.add(norm_u)
@@ -64,7 +67,7 @@ def load_threat_intel(
             text = line.strip()
             if not text:
                 continue
-            norm_u = normalize_url(text)
+            norm_u = normalize_url(text, keep_query=True)
             dom = extract_domain(text)
             if norm_u:
                 phishing_urls.add(norm_u)
@@ -89,7 +92,7 @@ def lookup_feed_status(
     popular_rank_cutoff: int = 100_000,
 ) -> dict[str, object]:
     """Check threat feeds and Top-1M rank with guardrails against popular-domain false hits."""
-    norm_u = normalize_url(raw_url)
+    norm_u = normalize_url(raw_url, keep_query=True)
     dom = extract_domain(raw_url)
     rank = top_ranks.get(dom)
 
